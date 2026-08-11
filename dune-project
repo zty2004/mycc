@@ -5,22 +5,21 @@
 (generate_opam_files true)
 
 (source
- (github username/reponame))
+ (github zty2004/mycc))
 
-(authors "Author Name <author@example.com>")
+(authors "zuotianyou <zuotianyou.zty@alibaba-inc.com>")
 
-(maintainers "Maintainer Name <maintainer@example.com>")
+(maintainers "zuotianyou <zuotianyou.zty@alibaba-inc.com>")
 
-(license LICENSE)
-
-(documentation https://url/to/documentation)
+(license MIT)
 
 (package
  (name mycc)
- (synopsis "A short synopsis")
- (description "A longer description")
+ (synopsis "A toy C compiler written in OCaml")
+ (description
+  "mycc is a small compiler for a subset of C, implemented in OCaml as a hands-on exercise in compiler construction.")
  (depends ocaml)
  (tags
-  ("add topics" "to describe" your project)))
+  ("compiler" "c" "lexer")))
 
 ; See the complete stanza docs at https://dune.readthedocs.io/en/stable/reference/dune-project/index.html
