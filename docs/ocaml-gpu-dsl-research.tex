@@ -1,0 +1,758 @@
+% !TeX program = xelatex
+% Compile with: xelatex -interaction=nonstopmode ocaml-gpu-dsl-research.tex  (run twice)
+\documentclass[UTF8, 11pt, a4paper]{ctexart}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{enumitem}
+\usepackage{framed}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+\newcommand{\OcamlGpuTitle}{基于 OCaml 构建高性能 GPU 编程语言的可行性研究}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=[HTML]{1A4F8A},
+  urlcolor=[HTML]{1A4F8A},
+  citecolor=[HTML]{1A4F8A},
+  pdftitle={\OcamlGpuTitle},
+  pdfauthor={zuotianyou}
+}
+
+\definecolor{codebg}{HTML}{F6F7F9}
+\definecolor{codekw}{HTML}{8B1A5B}
+\definecolor{codecmt}{HTML}{5C6670}
+\definecolor{codestr}{HTML}{1F6F43}
+\definecolor{rulegray}{HTML}{C8CDD2}
+
+\lstdefinestyle{base}{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecmt}\itshape,
+  stringstyle=\color{codestr},
+  numbers=none,
+  frame=single,
+  rulecolor=\color{rulegray},
+  framesep=5pt,
+  breaklines=true,
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  upquote=true,
+  captionpos=b,
+  aboveskip=8pt,
+  belowskip=8pt
+}
+
+\lstdefinelanguage{OCamlX}{
+  morekeywords={let,rec,in,and,type,val,module,sig,struct,end,match,with,
+    function,fun,if,then,else,begin,open,include,external,of,when,as,
+    mutable,private,virtual,constraint,exception,assert,try,while,do,done,
+    for,to,downto,lazy,new,object,method,initializer,inherit,class,
+    functor,nonrec,int,float,bool,string,unit,array,list,option},
+  sensitive=true,
+  morecomment=[s]{(*}{*)},
+  morestring=[b]"
+}
+
+\lstdefinelanguage{Pseudo}{
+  morekeywords={kernel,tile,for,parallel,in,shared,reg,global,let,fn,
+    return,schedule,layout,barrier,pipeline,stage,fuse,split,swizzle},
+  sensitive=true,
+  morecomment=[l]{//},
+  morestring=[b]"
+}
+
+\lstset{style=base}
+
+\newenvironment{keybox}
+  {\begin{framed}\noindent\small}
+  {\end{framed}}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{\OcamlGpuTitle}\\[6pt]
+  \large 现状调研、痛点分析与设计路线}
+\author{zuotianyou}
+\date{2026 年 8 月}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent
+本文调研函数式编程（FP）范式在 GPU 高性能计算领域的既有应用，分析当前主流
+GPU 编程语言（CUDA C++、Triton、TileLang、CuTe DSL 等）的结构性痛点，评估
+函数式类型系统与重写式优化在多大程度上能够回应这些痛点，并给出一个以 OCaml
+为宿主语言的 tile 级 GPU 编程语言的设计草案与长期路线图。
+
+核心结论是：FP 与 GPU 的结合并非空白领域，而是已有约二十年积累，并已分化为
+四条技术路线；其中"全自动并行的纯函数式数组语言"（以 Futhark 为代表）已相当
+成熟，不宜重复；真正的空白位于\textbf{tile 级显式控制与强类型静态保障的交叉
+点}——当前该层次的全部主流方案（Triton、Gluon、TileLang、CuTe DSL）均以
+Python 为宿主，无一具备类型系统层面的正确性保障。这构成了 OCaml 方案的差异化
+立足点。
+
+本文同时明确指出 FP 无法解决的部分：Tensor Core 的 MMA 寄存器布局、异步拷贝与
+warp specialization 等属于硬件契约，函数式抽象只能安全地暴露而非抽象掉它们；
+且纯函数式语义与原地更新、显存复用存在本质张力。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{引言：本文与 mycc 项目的关系}
+%======================================================================
+
+需要首先厘清两件事的边界。
+
+\paragraph{mycc 项目的定位}
+当前仓库中的 \code{mycc} 是一个\textbf{练手项目}，目标明确且有限：用 OCaml
+实现一个 MiniC 编译器，走通"词法分析 $\to$ 语法分析 $\to$ 类型检查 $\to$
+中间表示 $\to$ 代码生成"的完整链路。它的价值在于工程训练本身，不承担任何
+研究性目标，也不需要为长期目标做架构妥协。
+
+\paragraph{长期目标的定位}
+"基于 OCaml 的高性能 GPU 编程语言"（对标 CUDA / Triton / TileLang）是一个
+独立的、长期的研究与工程目标。它与 \code{mycc} 的关系是\textbf{技能的迁移，
+而非代码的复用}：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item \code{mycc} 中练成的 \code{ocamllex} / \code{menhir} 使用、AST 设计、
+        符号表与作用域管理、类型检查器结构、IR 设计与降级（lowering）、
+        IR 解释器作为正确性 oracle 的做法，全部可直接迁移；
+  \item 但 GPU 语言的\textbf{核心难点不在前端}。MiniC 编译器的难点在"把语言
+        跑起来"，GPU 语言的难点在"类型系统能表达什么"以及"后端能生成多快的
+        代码"。这两者几乎不重叠。
+\end{itemize}
+
+因此本文不修改 \code{mycc} 的计划，仅作为长期目标的独立技术备忘。
+
+%======================================================================
+\section{背景：GPU 编程的抽象层次}
+%======================================================================
+
+理解痛点前，需要先建立层次坐标系。当前 GPU 编程生态大致分为五层：
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{层次} & \textbf{代表} & \textbf{程序员控制什么} \\
+\midrule
+L0 硬件指令 & PTX / SASS / AMDGCN & 寄存器分配、指令调度 \\
+L1 线程级 & CUDA C++、HIP、Descend & 每线程行为、shared memory、barrier \\
+L2 tile 级 & Triton、Gluon、TileLang、CuTe DSL & tile 形状、内存层级搬运、流水线 \\
+L3 张量表达式级 & Halide、TVM TE、Exo、RISE/ELEVATE & 算法与调度分离，调度显式 \\
+L4 全自动 & Futhark、Accelerate、JAX、XLA & 只写数学，调度交给编译器 \\
+\bottomrule
+\end{tabularx}
+\caption{GPU 编程抽象层次}
+\end{table}
+
+\begin{keybox}
+\textbf{关键观察：} L4 是函数式语言的传统主场且已相当拥挤；L1 有 Descend 这样
+的类型安全尝试；L3 有 RISE/ELEVATE 的函数式实现。\textbf{L2（tile 级）是唯一
+一个既是当前工业界主战场、又完全没有强类型函数式方案的层次。}
+\end{keybox}
+
+%======================================================================
+\section{现有 GPU 编程语言的痛点}
+%======================================================================
+
+以下痛点按"是否可能被语言设计缓解"排序。
+
+\subsection{P1：正确性完全依赖程序员}
+
+CUDA C++ 中，data race、barrier divergence（部分线程到达
+\code{\_\_syncthreads} 而其他线程未到达）、shared memory bank conflict
+均无任何编译期保障。工具链提供的是\emph{事后}检测（\code{compute-\allowbreak{}sanitizer}），
+而非\emph{事前}拒绝。
+
+这是一个典型的"类型系统本该介入但没有介入"的位置。Descend 项目已证明该问题
+可以被类型系统解决（见 \S\ref{sec:descend}）。
+
+\subsection{P2：形状与布局不在类型中}
+
+两个层面的问题：
+
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Shape}：张量维度错配在 Python DSL 中是运行时错误。哪怕在
+        CUDA C++ 中，形状也只是一堆 \code{int} 参数，编译器无从检查。
+  \item \textbf{Layout}：这一层更严重。Tensor Core 的 MMA 指令要求操作数以
+        特定方式分布在 warp 内 32 个线程的寄存器中；避免 bank conflict 需要
+        特定的 swizzle 模式；TMA 描述符要求特定的内存排布。这些约束目前
+        \textbf{完全靠文档、注释和约定}维护。CuTe 的 \code{Layout} 代数是
+        目前最好的工程答案，但它是 C++ 模板元编程的产物，错误信息极其恶劣。
+\end{enumerate}
+
+\subsection{P3：算法与调度纠缠}
+
+在 CUDA C++ 中，数学逻辑与 tiling、double buffering、软件流水线、
+warp specialization 写在同一段代码里。后果是：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item 换一个 shape 需要重写而非重新配置；
+  \item 换一代硬件（Ampere $\to$ Hopper $\to$ Blackwell）需要重写；
+  \item 无法对"同一算法的不同调度"做系统性搜索。
+\end{itemize}
+
+Halide 提出的"算法与调度分离"是对该痛点的经典回应，TVM、Exo、TileLang
+均延续此思路。
+
+\subsection{P4：kernel 不可组合}
+
+kernel 是一个黑盒。两个 kernel 无法通过语言机制组合成一个 fused kernel——
+要么手工重写，要么依赖编译器的启发式融合。这意味着\textbf{不存在"算子代数"}：
+没有结合律、没有可推理的等式，抽象无法零成本叠加。
+
+这是函数式范式最直接命中的痛点。
+
+\subsection{P5：编译器黑箱与暴力调参}
+
+Triton 的普遍评价是"好写、难调"。性能取决于 \code{BLOCK\_M}、
+\code{BLOCK\_N}、\code{num\_warps}、\code{num\_stages} 等一组 magic number，
+而这些数字与最终生成代码之间的因果链对用户不可见。实践中的做法是网格搜索
+（\code{@triton.autotune}），编译代价高昂——Triton 社区已就 autotuning
+成本开出专门的 RFC 讨论。
+
+问题的本质是：\textbf{调度决策不是程序中的一等对象，因此无法被推理，只能被
+搜索。}
+
+\subsection{P6：可移植性}
+
+CUDA $\to$ ROCm $\to$ 各类 NPU 的迁移基本等于重写。Triton 通过 MLIR 提供了
+部分可移植性，但达到 peak 性能仍需 per-backend 调优。
+
+\subsection{P7：元编程能力薄弱}
+
+当前 L2 层方案全部把 \textbf{Python 当作宏语言}使用。后果：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item 生成逻辑（Python 控制流）与被生成逻辑（kernel 语义）在语法上混杂，
+        新手极难分辨哪一行在编译期执行；
+  \item 生成期无类型检查，错误暴露在运行期甚至生成出的 CUDA 代码编译期；
+  \item 无法对代码生成器本身做类型化的抽象。
+\end{itemize}
+
+这是多阶段编程（multi-stage programming）已经解决过的问题，而 Python 恰好
+是最不适合承载它的语言之一。
+
+%======================================================================
+\section{函数式编程在 GPU 上的既有工作}
+%======================================================================
+
+调研发现该领域已分化为四条路线，彼此的技术假设差异极大。
+
+\subsection{路线 A：纯函数式数据并行语言（全自动并行，L4）}
+
+\paragraph{Futhark}
+哥本哈根大学 DIKU 出品，编译器本身用 Haskell 实现。核心技术贡献有两点：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item \textbf{Uniqueness types}：在纯函数式语义下支持原地数组更新，这是
+        性能的关键前提；
+  \item \textbf{Incremental flattening}：处理嵌套数据并行时，不做单一的
+        flattening 决策，而是生成一棵包含多种并行化方案的代码树，运行时
+        依据实际规模选择。
+\end{itemize}
+
+后端可生成 CUDA / OpenCL / HIP / 多核 CPU。这是工业可用度最高的纯函数式
+GPU 语言。
+
+\paragraph{其他}
+Accelerate（Haskell 内嵌 DSL）、SaC（Single Assignment C）、APL / Co-dfns、
+DaCe。2025 年有一篇系统性对比研究《Comparing Parallel Functional Array
+Languages》同时评测 Accelerate、APL、DaCe、Futhark、SaC，结论是：函数式代码
+显著短于手工优化基线，性能"与现有最佳常规方案具有竞争力"，且能从\textbf{单一
+源码}同时生成多核与 GPU 可执行文件，向新架构移植的成本显著更低。
+
+\paragraph{Dex}
+Google Research 的函数式数组语言。最有价值的贡献是把\textbf{索引集合
+（index sets）编码进类型系统}，以及"保持并行性的自动微分"。它证明了
+"类型化下标"这条路在实践中可行，是 P2 痛点的一个真实解法原型。
+
+\subsection{路线 B：函数式 IR 加重写式调度（L3）}
+
+\paragraph{Lift $\to$ RISE / ELEVATE}
+Steuwer 等人的系列工作，是本文认为对长期目标最有启发的一支。
+
+\begin{itemize}[leftmargin=1.6em]
+  \item \textbf{RISE} 是一个纯函数式的数据并行 IR，使用依赖类型\textbf{符号化
+        追踪数组维度}，把形状信息嵌入类型系统。它\emph{不包含}循环与内存赋值
+        等命令式元素，因此保持\textbf{引用透明}——这正是安全进行算法变换的前提。
+  \item \textbf{ELEVATE} 是一门独立的\emph{策略语言}（strategy language），把
+        离散的重写规则组合成完整的优化方案。单条规则做局部决策（如算子融合），
+        一个 ELEVATE 策略则刻画完整的编译调度，其角色等价于 Halide/TVM 的
+        schedule，\textbf{但调度本身是可组合、可推理的一等程序}。
+\end{itemize}
+
+该工作获得 CACM Research Highlight。已知短板：形式化翻译层\textbf{尚缺内存
+复用机制}，导致显存占用高于优化了 buffer 分配的竞争系统；Shine 编译器相对
+Lift 的平均加速约 5\%，且在部分 NVIDIA 场景下更慢。
+
+\paragraph{Exo}
+"user-schedulable language"，把调度原语暴露为用户可扩展的库而非编译器内置，
+思路上与 ELEVATE 同源，实现上更工程化。
+
+\subsection{路线 C：类型系统保障 GPU 安全（L1）}
+\label{sec:descend}
+
+\paragraph{Descend}（PLDI 2024）
+这是"类型系统直接解决 CUDA 痛点"的最强证据。要点：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item 针对 CUDA 基于裸指针的内存访问所导致的 data race 与 deadlock；
+  \item 用 Rust 式的 \textbf{ownership 与 lifetime} 管理内存；
+  \item 层次化地调度 \textbf{grid / block / thread} 执行资源；
+  \item 扩展的 borrow checker 引入 \textbf{views}，用于描述安全的并行访问模式，
+        在编译期排除冲突；
+  \item 基准测试显示相对手写 CUDA \textbf{无显著运行时开销}。
+\end{itemize}
+
+结论：\emph{GPU 的安全性保障可以做到零成本。}这直接否证了"安全抽象必然损失
+性能"的常见假设。
+
+\subsection{路线 D：宿主语言内嵌 DSL 与 staging}
+
+这条路线与长期目标关系最直接。
+
+\paragraph{SPOC / Sarek（OCaml）}
+Bourgoin、Chailloux、Lamotte 于 2013--2014 年的工作：OCaml 的 GPGPU 抽象层
+（SPOC）加内嵌 kernel DSL（Sarek），同时支持 CUDA 与 OpenCL 后端，并提供
+GPGPU 代码的可组合性。
+
+\textbf{这是 OCaml 在该方向上唯一严肃的先例，且已基本停止维护。}这一事实
+有两重含义：（一）位置是空着的；（二）需要认真思考它为何没能延续——很可能与
+当时 OpenCL 的衰落以及 OCaml 在数值计算生态中的边缘位置有关。
+
+\paragraph{MetaOCaml}
+类型安全的多阶段编程：\code{.<\ >.} 引号生成代码，且\textbf{生成物的类型正确性
+在生成器的类型检查阶段即被保证}。2025 年有《MetaOCaml: ten years later》系统
+描述论文，说明该实现仍在演进。这是对 P7 的正面回答——用真正的 staging 替代
+"Python 当宏"。
+
+\paragraph{OCANNL}
+ahrefs 维护的活跃项目：OCaml 从零实现的张量框架，自行生成 CUDA 代码。是当前
+OCaml 生态中最接近长期目标的活体工程，值得研读其 codegen 与内存管理部分。
+
+\paragraph{JAX}
+不常被归入 FP 讨论，但它是函数式思想在工业界最大规模的成功：函数式 tracing、
+\code{grad} / \code{vmap} / \code{scan} 作为可组合的高阶变换、要求纯函数以
+支持变换。它证明了\textbf{组合子设计在真实 ML 工作负载上的价值}。
+
+\subsection{当前 L2 层的全景}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l l X@{}}
+\toprule
+\textbf{方案} & \textbf{宿主} & \textbf{范式} & \textbf{静态保障} \\
+\midrule
+CUDA C++ / CUTLASS & C++ & 命令式 + 模板元编程 & 仅模板约束，错误信息恶劣 \\
+Triton & Python & 命令式 + 隐式调度 & 无 \\
+Gluon & Python & tile 级显式 & 无 \\
+TileLang & Python & dataflow + 显式内存 & 无（有 layout inference pass） \\
+CuTe DSL & Python & Layout 代数 & 运行时 \\
+Pallas / Mosaic & Python & tile 级 & 无 \\
+Descend & 自有 & 命令式 + ownership & \textbf{race freedom} \\
+\midrule
+\emph{长期目标} & \emph{OCaml} & \emph{函数式 + 显式 tile} & \emph{shape + layout + race} \\
+\bottomrule
+\end{tabularx}
+\caption{tile 级 GPU 编程方案对比}
+\end{table}
+
+\begin{keybox}
+\textbf{空白确认：} L2 层的全部主流方案以 Python 为宿主，静态保障一栏基本为空。
+NVIDIA 在 2025 年还为 Triton 增加了 CUDA Tile IR 后端，表明该层次正是当前
+投入的重心。\textbf{"tile 级 + 强类型函数式宿主"这个组合目前不存在。}
+\end{keybox}
+
+%======================================================================
+\section{FP 的优势与边界}
+%======================================================================
+
+\subsection{能够解决的部分}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{痛点} & \textbf{FP 机制} & \textbf{作用方式} \\
+\midrule
+P3 / P4 & 引用透明 & 无副作用使"优化 = 保语义重写"，融合成为\emph{定理}而非启发式。RISE/ELEVATE 已实证该路径可达手调水平 \\
+P2 & GADT / 索引类型 / 轻量依赖类型 & 把 shape、memory space（global / shared / register）、layout 编码进类型。Dex 的 index sets 与 RISE 的依赖类型是原型 \\
+P1 & ownership / effects & Descend 已证明借用检查可零开销消除 data race。OCaml 5 的 effect handlers 与默认不可变对此类分析友好 \\
+P5 & schedule 作为一等值 & ELEVATE 式策略可组合、可推理、可被搜索，优于"magic number + 网格搜索" \\
+P7 & multi-stage programming & MetaOCaml 式类型安全代码生成，生成期即完成类型检查 \\
+P6 & IR 与后端解耦 & 纯函数式 IR 不绑定内存模型，多后端降级更清晰 \\
+\bottomrule
+\end{tabularx}
+\caption{FP 机制与痛点的对应}
+\end{table}
+
+此外，一个常被忽略的优势是：\textbf{OCaml 是编写编译器本身的优秀工具}。
+代数数据类型加模式匹配、不可变 IR、模块系统，使得编译器代码本身的可维护性
+显著优于 C++ 或 Python 实现。这一点在 \code{mycc} 练手项目中就能直接体会到。
+
+\subsection{无法解决的部分}
+
+必须诚实地划出边界，否则设计会走向失败。
+
+\paragraph{（一）硬件契约无法被抽象掉}
+Tensor Core 的 MMA 寄存器布局、\code{cp.async} / TMA 异步拷贝、
+warp specialization、指令级并行——这些本质上是硬件契约。函数式抽象能做的是
+\textbf{安全地暴露}它们（用类型标注 layout 约束，编译期检查），而不是
+\textbf{抽象掉}它们。TileLang 的做法是务实的正确答案：显式的
+\code{T.alloc\_shared} / \code{T.alloc\_fragment} 加自动的 layout inference
+pass，而非试图隐藏内存层级。
+
+\paragraph{（二）纯函数式语义与原地更新的本质张力}
+GPU 性能高度依赖 buffer 复用与 shared memory 的精细管理，而这与"值不可变"
+直接冲突。Futhark 用 uniqueness types 解决；RISE 至今因缺乏 memory reuse
+机制而显存占用偏高。\textbf{这个问题必须在设计第一天就纳入，不能作为后续
+优化。}
+
+\paragraph{（三）"纯"是有成本的}
+Futhark 官方性能文档列出的坑极具教育意义，应视为设计约束清单：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item 对数组类型使用 \code{scan} / \code{reduce} 很慢，应改用 tuple；
+  \item 小数组仍被装箱并堆分配，因为编译器一律假设数组是大的；
+  \item tuple 作为循环变量时会整体拷贝；
+  \item sum type 若各分支载荷类型不同，无法共享内存槽位，大数组时浪费严重；
+  \item 由大子数组构造多维数组必须整体拷贝；
+  \item 通常"免费"的操作在跨 entry point 返回、或条件分支两侧数据表示不同时
+        会触发完整内存拷贝；
+  \item GPU 只支持\textbf{规则}的嵌套并行，不规则结构会退化为串行循环甚至
+        编译失败；
+  \item 全量内联导致代码爆炸，编译变慢且运行时可能更慢。
+\end{itemize}
+
+\paragraph{（四）生态现实}
+OCaml 官方社区对此有过坦率讨论，主要障碍包括：机器学习领域几乎没有商业需求
+因而人力不足；从零构建自动微分框架工作量极大且缺乏用户反馈闭环；张量维度
+类型化"在依赖类型之外没有好的类型系统方案"；现有库多为 C++ 绑定，而 PyTorch
+向 Python 迁移可能使这些绑定过时；OpenCL 在工业界"几乎无人使用"且落后于 CUDA。
+
+现实约束：OCaml 没有原生 GPU 后端，必须经由 CUDA C 文本、PTX、NVRTC 或 LLVM
+生成代码，并通过 FFI 驱动运行时。
+
+%======================================================================
+\section{设计草案：一个 OCaml 宿主的 tile 级 GPU 语言}
+%======================================================================
+
+\subsection{定位陈述}
+
+\begin{keybox}
+\textbf{不做：}"OCaml 版 Futhark"——全自动并行、隐式调度、纯数学表达。该位置
+已被 Futhark 占据，且自动调度是研究级难题，单人长期项目难以竞争。
+
+\textbf{要做：}一个以 OCaml 为宿主的 \textbf{tile 级} GPU 编程语言，能力对标
+TileLang / Gluon，差异化完全建立在\textbf{类型系统提供的静态保障}上。
+\end{keybox}
+
+\subsection{三个核心设计决策}
+
+\paragraph{决策一：layout / memory space / shape 进入类型系统}
+这是项目的核心卖点，不是附属特性。类型应当能够表达：
+
+\begin{lstlisting}[language=OCamlX, caption={类型化 tile 的草案（示意）}]
+(* memory space as a phantom type parameter *)
+type global
+type shared
+type reg
+
+(* shape as type-level naturals, layout as a type-level descriptor *)
+type ('space, 'shape, 'layout, 'elt) tile
+
+(* a copy is only well-typed if the layouts are compatible *)
+val copy :
+  ('a, 's, 'la, 'e) tile ->
+  ('b, 's, 'lb, 'e) tile ->
+  ('la, 'lb) compatible ->
+  unit stmt
+
+(* an MMA is only well-typed if operands carry the required
+   fragment layout for the target architecture *)
+val mma :
+  arch:'arch ->
+  a:(reg, 'm * 'k, 'arch mma_a, 'e) tile ->
+  b:(reg, 'k * 'n, 'arch mma_b, 'e) tile ->
+  acc:(reg, 'm * 'n, 'arch mma_c, 'acc) tile ->
+  unit stmt
+\end{lstlisting}
+
+目标是让下列错误成为\textbf{类型错误}而非运行时崩溃或静默的性能悬崖：
+
+\begin{itemize}[leftmargin=1.6em]
+  \item shared memory 访问模式必然产生 bank conflict；
+  \item 传给 MMA 的操作数 fragment layout 不符合目标架构要求；
+  \item 缺失 barrier 导致的读写竞争；
+  \item 在错误的 memory space 上执行操作。
+\end{itemize}
+
+\paragraph{决策二：schedule 是一等可组合值}
+借鉴 ELEVATE。调度不应是注解或魔数，而应是可命名、可组合、可复用的值：
+
+\begin{lstlisting}[language=OCamlX, caption={schedule 作为一等值（示意）}]
+type strategy = ir -> ir option   (* may fail, hence option *)
+
+val seq   : strategy -> strategy -> strategy
+val orelse: strategy -> strategy -> strategy
+val repeat: strategy -> strategy
+val topdown : strategy -> strategy
+
+(* a named, reusable schedule for a class of GEMM shapes *)
+let gemm_hopper : strategy =
+  tile_m 128 |> seq (tile_n 256)
+             |> seq (pipeline ~stages:3)
+             |> seq (swizzle_shared 3)
+             |> seq (use_tma)
+\end{lstlisting}
+
+这样做的收益：调度可以被单元测试、可以被 diff、可以被程序化搜索，而且
+搜索空间是\textbf{结构化的}而非笛卡尔积。
+
+\paragraph{决策三：类型安全的代码生成（staging）}
+用 GADT 编码的表达式类型，或直接使用 MetaOCaml 的 staging，使
+"生成 GPU 代码的 OCaml 程序"本身受类型检查保护。后端\textbf{第一版输出
+CUDA C 文本，通过 NVRTC 运行时编译}——不要一开始就碰 PTX，也不要一开始就
+上 LLVM。理由是 CUDA C 保留了 \code{nvcc} 的全部优化能力，可以先把语言语义
+和类型系统这两个真正的难点做对。
+
+\subsection{整体架构草案}
+
+\begin{lstlisting}[language=Pseudo, caption={编译流水线}]
+OCaml host program (embedded DSL, typed)
+  |  GADT / staged construction -- shape & layout checked HERE
+  v
+Tile IR  (functional, referentially transparent, shape-indexed)
+  |  ELEVATE-style strategies (first-class, composable)
+  v
+Scheduled Tile IR  (explicit memory spaces, barriers, pipeline stages)
+  |  layout inference + memory reuse analysis
+  v
+Low IR  (thread-level, explicit registers and shared memory)
+  |
+  +--> CUDA C text --> NVRTC --> cubin        (phase 1)
+  +--> PTX                                     (phase 2)
+  +--> HIP / other backends                    (phase 3)
+  +--> reference interpreter (correctness oracle, always)
+\end{lstlisting}
+
+其中\textbf{参考解释器必须从第一天就存在}，作为所有优化的正确性基准——这是
+从 \code{mycc} 的 IR 解释器阶段可以直接迁移的经验。
+
+%======================================================================
+\section{长期路线图}
+%======================================================================
+
+以下按里程碑组织，每个阶段都要求有可运行、可测试的产出。
+
+\paragraph{阶段 0：前置能力（即 mycc 项目）}
+完成 MiniC 编译器全链路。产出的能力：\code{ocamllex} / \code{menhir}、
+AST 与符号表、类型检查器结构、IR 设计与 lowering、IR 解释器。
+\emph{此阶段与 GPU 无关，纯粹是工程训练。}
+
+\paragraph{阶段 1：运行时打通}
+OCaml 通过 FFI（\code{ctypes} 或手写 stub）绑定 CUDA Driver API 与 NVRTC。
+验收标准：从 OCaml 中把一个手写的 CUDA C 字符串编译、加载、传参、启动，
+取回结果。\emph{这一步不涉及任何语言设计，但它是全部后续工作的地基，且
+往往比预期困难。}
+
+\paragraph{阶段 2：最小内嵌 DSL}
+用 GADT 构造一个只能表达 elementwise 运算的内嵌 DSL，生成 CUDA C。
+验收标准：\code{c = a + b * 2.0} 能端到端跑通，且 shape 不匹配是类型错误。
+
+\paragraph{阶段 3：tile 抽象与 reduction}
+引入 memory space 的 phantom type、tile 类型、显式的 shared memory 分配与
+barrier。验收标准：写出一个正确的 reduction 与一个朴素的 tiled GEMM，
+性能达到 cuBLAS 的合理比例（此阶段不追求峰值）。
+
+\paragraph{阶段 4：schedule 一等化}
+把阶段 3 中硬编码的 tiling 参数提取为 ELEVATE 式策略，实现 \code{seq} /
+\code{orelse} / \code{repeat} 组合子。验收标准：同一份算法描述，通过更换
+策略值获得不同的调度，性能可复现地变化。
+
+\paragraph{阶段 5：布局与硬件特性}
+引入 layout 类型、swizzle、Tensor Core MMA、异步拷贝与软件流水线。这是
+性能的真正战场，也是类型系统价值最集中体现的地方。
+
+\paragraph{阶段 6：内存复用}
+实现 buffer 复用分析。这是 RISE 至今的短板，若能做好即构成实质性技术贡献。
+
+%======================================================================
+\section{风险与开放问题}
+%======================================================================
+
+\begin{enumerate}[leftmargin=1.8em]
+  \item \textbf{OCaml 类型系统够不够？}
+        shape 与 layout 的类型级编码，用 GADT 加 phantom type 能走多远？
+        什么时候不得不引入类型级自然数算术，甚至考虑 F$\star$ / Coq
+        风格的验证？这是最大的技术不确定性。Dex 与 RISE 都用了依赖类型。
+  \item \textbf{类型错误信息的可用性。}
+        重类型编码的通病是错误信息不可读（CUTLASS 的 C++ 模板即为反面教材）。
+        OCaml 在这方面比 C++ 好，但仍需专门设计。若错误信息不可用，整个
+        卖点将失效。
+  \item \textbf{硬件迭代速度。}
+        Hopper 到 Blackwell 的架构变化很大，layout 与异步原语随之变化。
+        类型系统必须对架构参数化，否则每代硬件都要重做。
+  \item \textbf{性能门槛的残酷性。}
+        GPU 领域"比手写慢 2 倍"等于"不可用"。所有抽象必须是零成本的。
+        Descend 证明安全性可以零成本，但那是在 L1 层。
+  \item \textbf{生态与人力。}
+        OCaml 社区在数值计算与 ML 方向人力稀薄。应把项目定位为
+        \emph{语言设计研究}而非\emph{生产工具}，以获得合理的成功判据。
+  \item \textbf{SPOC / Sarek 为何停止？}
+        应实际读一遍其论文与代码，理解其失败原因。这可能是本项目最有价值的
+        单次调研。
+\end{enumerate}
+
+%======================================================================
+\section{结论}
+%======================================================================
+
+\begin{enumerate}[leftmargin=1.8em]
+  \item FP 与 GPU 的结合已有约二十年积累，分为四条路线：全自动并行的纯函数式
+        数组语言（Futhark 等）、函数式 IR 加重写式调度（RISE/ELEVATE）、
+        类型系统保障安全（Descend）、宿主内嵌 DSL 与 staging（SPOC/Sarek、
+        MetaOCaml、JAX）。
+  \item 现有 GPU 语言的七个痛点中，P1（正确性）、P2（形状与布局）、
+        P3/P4（调度纠缠与不可组合）、P5（黑箱调参）、P7（元编程）均可被
+        函数式类型系统与重写式优化实质性缓解，且已各有原型验证。
+  \item FP 无法抽象掉硬件契约，且纯语义与原地更新存在本质张力。必须采用
+        "显式暴露内存层级 + 类型检查其正确性"的务实路线，而非试图隐藏。
+  \item 真正的空白位于\textbf{tile 级（L2）与强类型函数式宿主的交叉点}。
+        当前该层全部主流方案以 Python 为宿主，无静态保障。这是 OCaml 方案
+        的立足点。
+  \item 与 \code{mycc} 练手项目的关系是技能迁移而非代码复用。\code{mycc}
+        应保持其 MiniC 编译器的原定目标不变。
+\end{enumerate}
+
+%======================================================================
+\begin{thebibliography}{99}
+\addcontentsline{toc}{section}{参考文献}
+
+\bibitem{cmp2025}
+Comparing Parallel Functional Array Languages: Programming and Performance.
+arXiv:2505.08906, 2025. \\
+\url{https://arxiv.org/abs/2505.08906}
+
+\bibitem{futhark17}
+Troels Henriksen et al.
+\emph{Futhark: Purely Functional GPU-Programming with Nested Parallelism and
+In-Place Array Updates}. PLDI 2017. \\
+\url{https://hjemmesider.diku.dk/~zgh600/Publications/pldi17.pdf}
+
+\bibitem{futhark-flat}
+Incremental Flattening for Nested Data Parallelism on the GPU. PPoPP 2019. \\
+\url{https://futhark-lang.org/blog/2019-02-18-futhark-at-ppopp.html}
+
+\bibitem{futhark-perf}
+Writing Fast Futhark Programs (官方性能文档). \\
+\url{https://futhark.readthedocs.io/en/v0.25.11/performance.html}
+
+\bibitem{lift17}
+Michel Steuwer et al.
+\emph{Lift: A Functional Data-Parallel IR for High-Performance GPU Code
+Generation}. CGO 2017. \\
+\url{https://steuwer.info/files/publications/2017/CGO-Lift-IR.pdf}
+
+\bibitem{rise}
+RISE Language. \url{https://rise-lang.org/}
+
+\bibitem{riseshine}
+RISE \& Shine: Language-Oriented Compiler Design. arXiv:2201.03611. \\
+\url{https://arxiv.org/html/2201.03611v1}
+
+\bibitem{cacm}
+Achieving High Performance the Functional Way. CACM Research Highlight. \\
+\url{https://cacm.acm.org/research-highlights/achieving-high-performance-the-functional-way/}
+
+\bibitem{descend}
+Bastian Köpcke, Sergei Gorlatch, Michel Steuwer.
+\emph{Descend: A Safe GPU Systems Programming Language}. PLDI 2024. \\
+\url{https://arxiv.org/abs/2305.03448} \\
+\url{https://steuwer.info/files/publications/2024/PLDI-2024.pdf}
+
+\bibitem{dex}
+Dex: Array Programming with Typed Indices. \\
+\url{https://openreview.net/forum?id=rJxd7vsWPS}
+
+\bibitem{dexicfp}
+Getting to the Point: Index Sets and Parallelism-Preserving Autodiff for
+Pointful Array Programming. ICFP 2021. \\
+\url{https://dl.acm.org/doi/10.1145/3473593}
+
+\bibitem{tilelang}
+TileLang: Bridge Programmability and Performance in GPU Kernel Programming. \\
+\url{https://github.com/tile-ai/tilelang} \\
+\url{https://tilelang.com/get_started/overview.html}
+
+\bibitem{gluon}
+Introduction to Gluon — Triton Documentation. \\
+\url{https://triton-lang.org/main/getting-started/tutorials/gluon/intro.html}
+
+\bibitem{cudatile}
+Advancing GPU Programming with the CUDA Tile IR Backend for OpenAI Triton.
+NVIDIA Developer Blog, 2025. \\
+\url{https://developer.nvidia.com/blog/advancing-gpu-programming-with-the-cuda-tile-ir-backend-for-openai-triton/}
+
+\bibitem{tritonrfc}
+[RFC] Evaluating community interest in optimizing Triton kernel auto-tuning. \\
+\url{https://github.com/triton-lang/triton/issues/9308}
+
+\bibitem{exo}
+The Exo Language: A Low-Level User-Schedulable Language. \\
+\url{https://exo-lang.dev/}
+
+\bibitem{sarek}
+Mathias Bourgoin, Emmanuel Chailloux, Jean-Luc Lamotte.
+\emph{GPGPU Composition with OCaml}. ARRAY 2014. \\
+\url{https://dl.acm.org/doi/10.1145/2627373.2627379} \\
+Sarek — GPU Computing for OCaml: \url{https://github.com/mathiasbourgoin/Sarek}
+
+\bibitem{spoc}
+High-Performance GPGPU Programming with OCaml. OCaml Workshop 2013. \\
+\url{https://ocaml.org/conferences/ocaml/2013/proposals/gpgpu.pdf}
+
+\bibitem{metaocaml}
+Oleg Kiselyov. MetaOCaml — An OCaml Dialect for Multi-Stage Programming. \\
+\url{https://okmij.org/ftp/ML/MetaOCaml.html}
+
+\bibitem{metaocaml10}
+MetaOCaml: Ten Years Later — System Description.
+Science of Computer Programming, 2025. \\
+\url{https://www.sciencedirect.com/science/article/pii/S0167642325001364}
+
+\bibitem{ocannl}
+OCANNL: OCaml Compiles Algorithms for Neural Networks Learning. \\
+\url{https://github.com/ahrefs/ocannl}
+
+\bibitem{ocamldl}
+Why is OCaml bad at deep learning on the GPU? (discuss.ocaml.org) \\
+\url{https://discuss.ocaml.org/t/why-is-ocaml-bad-at-deep-learning-on-the-gpu/11403}
+
+\bibitem{spocdiscuss}
+OCaml on CUDA: SPOC, Sarek, Matrix Multiply? (discuss.ocaml.org) \\
+\url{https://discuss.ocaml.org/t/ocaml-on-cuda-spoc-sarek-matrix-multiply/11861}
+
+\end{thebibliography}
+
+\end{document}
